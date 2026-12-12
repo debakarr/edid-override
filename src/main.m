@@ -13,6 +13,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <IOKit/IOKitLib.h>
+#import <ServiceManagement/ServiceManagement.h>
 
 #import <float.h>
 #import <signal.h>
@@ -946,6 +947,7 @@ static void PrintUsage(FILE *stream) {
         "  uninstall-agent [--purge]   Remove the LaunchAgent\n"
         "  legacy-plist [--out PATH]   Generate a legacy display override plist\n"
         "  edid-info                   Parse and print the built-in or supplied EDID\n"
+        "  menu                        Run the menu bar app\n"
         "\n"
         "Options:\n"
         "  --edid <base64|hex|path>    EDID to apply (default: built-in example)\n"
@@ -1516,6 +1518,526 @@ static int CommandEDIDInfo(Options *options) {
 }
 
 
+#pragma mark - Menu bar UI
+
+// The menu bar app is a front end for the CLI. Actions run this same binary as
+// a child process, so the UI and the CLI always behave the same way.
+
+static NSString *const kPrefEDIDPath = @"edidPath";
+static NSString *const kPrefWidth = @"width";
+static NSString *const kPrefHeight = @"height";
+static NSString *const kPrefRefresh = @"refresh";
+static NSString *const kPrefHiDPI = @"hiDPI";
+static NSString *const kPrefInitialized = @"initialized";
+
+static NSUserDefaults *MenuDefaults(void) {
+    static NSUserDefaults *defaults;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        defaults = [[NSUserDefaults alloc] initWithSuiteName:@"local.edid-override.settings"];
+        [defaults registerDefaults:@{
+            kPrefWidth: @(kDefaultWidth),
+            kPrefHeight: @(kDefaultHeight),
+            kPrefRefresh: @(kDefaultRefresh),
+            kPrefHiDPI: @NO,
+        }];
+    });
+    return defaults;
+}
+
+// On first launch, adopt the installed agent's target so the UI matches what runs.
+static void ImportAgentSettings(void) {
+    NSUserDefaults *defaults = MenuDefaults();
+    if ([defaults boolForKey:kPrefInitialized]) return;
+    [defaults setBool:YES forKey:kPrefInitialized];
+
+    NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:AgentPlistPath()];
+    NSArray *arguments = plist[@"ProgramArguments"];
+    if (![arguments isKindOfClass:[NSArray class]]) return;
+
+    for (NSUInteger i = 0; i < arguments.count; i++) {
+        NSString *argument = arguments[i];
+        NSString *value = (i + 1 < arguments.count) ? arguments[i + 1] : nil;
+        if ([argument isEqualToString:@"--hidpi"]) {
+            [defaults setBool:YES forKey:kPrefHiDPI];
+        } else if (!value) {
+            continue;
+        } else if ([argument isEqualToString:@"--edid-file"]) {
+            [defaults setObject:value forKey:kPrefEDIDPath];
+        } else if ([argument isEqualToString:@"--width"]) {
+            [defaults setInteger:value.integerValue forKey:kPrefWidth];
+        } else if ([argument isEqualToString:@"--height"]) {
+            [defaults setInteger:value.integerValue forKey:kPrefHeight];
+        } else if ([argument isEqualToString:@"--refresh"]) {
+            [defaults setDouble:value.doubleValue forKey:kPrefRefresh];
+        }
+    }
+}
+
+static BOOL IsAppBundle(void) {
+    return [[NSBundle mainBundle].bundlePath hasSuffix:@".app"];
+}
+
+static BOOL AgentInstalled(void) {
+    return [[NSFileManager defaultManager] fileExistsAtPath:AgentPlistPath()];
+}
+
+static BOOL AgentLoaded(void) {
+    return RunTool(@"/bin/launchctl",
+                   @[@"print", [NSString stringWithFormat:@"gui/%u/%@", getuid(), kAgentLabel]],
+                   NULL) == 0;
+}
+
+static NSString *ModeTitle(size_t width, size_t height, double refresh, BOOL hiDPI) {
+    NSString *rate = refresh > 0
+        ? [NSString stringWithFormat:@" @ %g Hz", round(refresh * 100) / 100] : @"";
+    return [NSString stringWithFormat:@"%zu × %zu%@%@", width, height, rate,
+            hiDPI ? @" (HiDPI)" : @""];
+}
+
+static NSString *CurrentModeTitle(CGDirectDisplayID displayID) {
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displayID);
+    if (!mode) return @"unknown";
+    size_t width = 0, height = 0;
+    BOOL hiDPI = NO;
+    ModePixelSize(mode, &width, &height, &hiDPI);
+    NSString *title = ModeTitle(width, height, CGDisplayModeGetRefreshRate(mode), hiDPI);
+    CFRelease(mode);
+    return title;
+}
+
+typedef NS_ENUM(NSInteger, OverrideState) {
+    OverrideStateNoDisplay,
+    OverrideStateInactive,
+    OverrideStateActive,
+};
+
+// Menu items with this tag change state and are disabled while a command runs.
+static const NSInteger kMutatingTag = 1;
+
+@interface MenuController : NSObject <NSApplicationDelegate, NSMenuDelegate>
+@property (nonatomic, strong) NSStatusItem *statusItem;
+@property (nonatomic, strong) NSTimer *timer;
+@property (nonatomic, copy) NSString *busyTitle;
+- (void)updateIcon;
+@end
+
+static void MenuDisplayCallback(CGDirectDisplayID display,
+                                CGDisplayChangeSummaryFlags flags,
+                                void *userInfo) {
+    (void)display;
+    (void)flags;
+    MenuController *controller = (__bridge MenuController *)userInfo;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [controller updateIcon];
+    });
+}
+
+@implementation MenuController
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    ImportAgentSettings();
+
+    self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    NSMenu *menu = [NSMenu new];
+    menu.delegate = self;
+    self.statusItem.menu = menu;
+    [self updateIcon];
+
+    CGDisplayRegisterReconfigurationCallback(MenuDisplayCallback, (__bridge void *)self);
+    __weak typeof(self) weakSelf = self;
+    self.timer = [NSTimer scheduledTimerWithTimeInterval:5.0 repeats:YES block:^(NSTimer *timer) {
+        (void)timer;
+        [weakSelf updateIcon];
+    }];
+}
+
+#pragma mark Settings
+
+- (NSString *)edidPath {
+    return [MenuDefaults() stringForKey:kPrefEDIDPath];
+}
+
+- (NSData *)edid {
+    NSString *path = self.edidPath;
+    return LoadEDID(path ? [@"@" stringByAppendingString:path] : nil, NULL);
+}
+
+- (NSArray<NSString *> *)targetArguments {
+    NSUserDefaults *defaults = MenuDefaults();
+    NSMutableArray<NSString *> *arguments = [NSMutableArray arrayWithObjects:
+        @"--width", [NSString stringWithFormat:@"%ld", (long)[defaults integerForKey:kPrefWidth]],
+        @"--height", [NSString stringWithFormat:@"%ld", (long)[defaults integerForKey:kPrefHeight]],
+        @"--refresh", [NSString stringWithFormat:@"%.2f", [defaults doubleForKey:kPrefRefresh]],
+        nil];
+    if ([defaults boolForKey:kPrefHiDPI]) [arguments addObject:@"--hidpi"];
+    if (self.edidPath) {
+        [arguments addObject:@"--edid-file"];
+        [arguments addObject:self.edidPath];
+    }
+    return arguments;
+}
+
+- (NSArray<NSString *> *)command:(NSString *)command {
+    return [@[command] arrayByAddingObjectsFromArray:self.targetArguments];
+}
+
+#pragma mark State
+
+- (OverrideState)overrideState:(CGDirectDisplayID *)displayID {
+    NSData *edid = self.edid;
+    BOOL found = NO;
+    CGDirectDisplayID target = FindTargetDisplay(edid, 0, &found);
+    if (!found) return OverrideStateNoDisplay;
+    if (displayID) *displayID = target;
+
+    // Without the override, the display reports vendor/model 0 (or its own IDs).
+    BOOL active = edid &&
+        CGDisplayVendorNumber(target) == EDIDVendor(edid) &&
+        CGDisplayModelNumber(target) == EDIDProduct(edid);
+    return active ? OverrideStateActive : OverrideStateInactive;
+}
+
+- (void)updateIcon {
+    OverrideState state = [self overrideState:NULL];
+    NSString *symbol = (state == OverrideStateInactive)
+        ? @"display.trianglebadge.exclamationmark" : @"display";
+    NSImage *image = [NSImage imageWithSystemSymbolName:symbol
+                                accessibilityDescription:@"EDID Override"];
+    image.template = YES;
+
+    NSStatusBarButton *button = self.statusItem.button;
+    button.image = image;
+    button.title = image ? @"" : @"EDID";
+    button.appearsDisabled = (state == OverrideStateNoDisplay);
+    switch (state) {
+        case OverrideStateActive: button.toolTip = @"EDID override active"; break;
+        case OverrideStateInactive: button.toolTip = @"EDID override not active"; break;
+        case OverrideStateNoDisplay: button.toolTip = @"No external display"; break;
+    }
+}
+
+#pragma mark Menu
+
+- (NSMenuItem *)addInfo:(NSMenu *)menu title:(NSString *)title symbol:(NSString *)symbol {
+    NSMenuItem *item = [menu addItemWithTitle:title action:NULL keyEquivalent:@""];
+    if (symbol) {
+        item.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
+    }
+    return item;
+}
+
+- (NSMenuItem *)addAction:(NSMenu *)menu title:(NSString *)title action:(SEL)action
+                 mutating:(BOOL)mutating {
+    NSMenuItem *item = [menu addItemWithTitle:title action:action keyEquivalent:@""];
+    item.target = self;
+    if (mutating) item.tag = kMutatingTag;
+    return item;
+}
+
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    return !(self.busyTitle && item.tag == kMutatingTag);
+}
+
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    [menu removeAllItems];
+    NSUserDefaults *defaults = MenuDefaults();
+    CGDirectDisplayID displayID = 0;
+    OverrideState state = [self overrideState:&displayID];
+
+    if (self.busyTitle) {
+        [self addInfo:menu title:self.busyTitle symbol:@"hourglass"];
+        [menu addItem:[NSMenuItem separatorItem]];
+    }
+
+    if (state == OverrideStateNoDisplay) {
+        [self addInfo:menu title:@"No external display" symbol:@"display"];
+    } else {
+        NSString *name = DisplayName(displayID);
+        if (name.length == 0) name = [NSString stringWithFormat:@"Display %u", displayID];
+        [self addInfo:menu title:name symbol:@"display"];
+        [self addInfo:menu title:[@"Current: " stringByAppendingString:CurrentModeTitle(displayID)]
+               symbol:nil];
+        if (state == OverrideStateActive) {
+            [self addInfo:menu title:@"EDID override active" symbol:@"checkmark.circle.fill"];
+        } else {
+            [self addInfo:menu title:@"EDID override not active"
+                   symbol:@"exclamationmark.triangle.fill"];
+        }
+    }
+
+    NSString *target = ModeTitle([defaults integerForKey:kPrefWidth],
+                                 [defaults integerForKey:kPrefHeight],
+                                 [defaults doubleForKey:kPrefRefresh],
+                                 [defaults boolForKey:kPrefHiDPI]);
+    [self addInfo:menu title:[@"Target: " stringByAppendingString:target] symbol:nil];
+
+    BOOL agentInstalled = AgentInstalled();
+    NSString *agentText = !agentInstalled ? @"Auto-apply: off"
+        : (AgentLoaded() ? @"Auto-apply: on" : @"Auto-apply: installed, not running");
+    [self addInfo:menu title:agentText symbol:nil];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+    [self addAction:menu title:@"Apply EDID Override" action:@selector(applyOverride:)
+           mutating:YES];
+    NSMenuItem *reset = [self addAction:menu title:@"Reset to Factory EDID"
+                                 action:@selector(resetOverride:) mutating:YES];
+    reset.toolTip = @"Removes the virtual EDID. Turns off auto-apply first.";
+
+    [menu addItem:[NSMenuItem separatorItem]];
+    if (state != OverrideStateNoDisplay) {
+        NSMenuItem *resolution = [menu addItemWithTitle:@"Resolution" action:NULL keyEquivalent:@""];
+        resolution.submenu = [self resolutionMenu:displayID];
+    }
+    NSMenuItem *edidItem = [menu addItemWithTitle:@"EDID" action:NULL keyEquivalent:@""];
+    edidItem.submenu = [self edidMenu];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *agent = [self addAction:menu title:@"Keep Applied Automatically"
+                                 action:@selector(toggleAgent:) mutating:YES];
+    agent.state = agentInstalled ? NSControlStateValueOn : NSControlStateValueOff;
+    agent.toolTip = @"Re-applies the EDID after reconnects, KVM switches, sleep, and login.";
+    if (IsAppBundle()) {
+        NSMenuItem *login = [self addAction:menu title:@"Open at Login"
+                                     action:@selector(toggleLoginItem:) mutating:NO];
+        login.state = ([SMAppService mainAppService].status == SMAppServiceStatusEnabled)
+            ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    [self addAction:menu title:@"Open Log" action:@selector(openLog:) mutating:NO];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+    [self addInfo:menu title:[NSString stringWithFormat:@"%@ %@", kToolName, kToolVersion]
+           symbol:nil];
+    [menu addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
+}
+
+- (NSMenu *)resolutionMenu:(CGDirectDisplayID)displayID {
+    NSMenu *submenu = [NSMenu new];
+
+    size_t currentWidth = 0, currentHeight = 0;
+    BOOL currentHiDPI = NO;
+    double currentRefresh = 0;
+    CGDisplayModeRef current = CGDisplayCopyDisplayMode(displayID);
+    if (current) {
+        ModePixelSize(current, &currentWidth, &currentHeight, &currentHiDPI);
+        currentRefresh = CGDisplayModeGetRefreshRate(current);
+        CFRelease(current);
+    }
+
+    NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(displayID, NULL);
+    for (CFIndex i = 0; modes && i < CFArrayGetCount(modes); i++) {
+        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (!CGDisplayModeIsUsableForDesktopGUI(mode)) continue;
+        size_t width = 0, height = 0;
+        BOOL hiDPI = NO;
+        ModePixelSize(mode, &width, &height, &hiDPI);
+        double refresh = round(CGDisplayModeGetRefreshRate(mode) * 100) / 100;
+        NSString *key = [NSString stringWithFormat:@"%zux%zu@%.2f/%d", width, height, refresh, hiDPI];
+        if ([seen containsObject:key]) continue;
+        [seen addObject:key];
+        [entries addObject:@{@"w": @(width), @"h": @(height), @"r": @(refresh), @"hidpi": @(hiDPI)}];
+    }
+    if (modes) CFRelease(modes);
+
+    [entries sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        double areaA = [a[@"w"] doubleValue] * [a[@"h"] doubleValue];
+        double areaB = [b[@"w"] doubleValue] * [b[@"h"] doubleValue];
+        if (areaA != areaB) return areaA > areaB ? NSOrderedAscending : NSOrderedDescending;
+        if ([a[@"hidpi"] boolValue] != [b[@"hidpi"] boolValue]) {
+            return [a[@"hidpi"] boolValue] ? NSOrderedDescending : NSOrderedAscending;
+        }
+        return [b[@"r"] compare:a[@"r"]];
+    }];
+
+    for (NSDictionary *entry in entries) {
+        size_t width = [entry[@"w"] unsignedLongValue];
+        size_t height = [entry[@"h"] unsignedLongValue];
+        double refresh = [entry[@"r"] doubleValue];
+        BOOL hiDPI = [entry[@"hidpi"] boolValue];
+        NSMenuItem *item = [self addAction:submenu title:ModeTitle(width, height, refresh, hiDPI)
+                                    action:@selector(selectMode:) mutating:YES];
+        item.representedObject = entry;
+        BOOL isCurrent = width == currentWidth && height == currentHeight &&
+                         hiDPI == currentHiDPI && fabs(refresh - currentRefresh) < 0.01;
+        item.state = isCurrent ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if (entries.count == 0) [self addInfo:submenu title:@"No modes available" symbol:nil];
+    return submenu;
+}
+
+- (NSMenu *)edidMenu {
+    NSMenu *submenu = [NSMenu new];
+    NSString *path = self.edidPath;
+
+    NSData *builtIn = LoadEDID(nil, NULL);
+    NSString *builtInName = EDIDMonitorName(builtIn) ?: @"example";
+    NSMenuItem *builtInItem = [self addAction:submenu
+                                        title:[NSString stringWithFormat:@"Built-in (%@)", builtInName]
+                                       action:@selector(useBuiltInEDID:) mutating:YES];
+    builtInItem.state = path ? NSControlStateValueOff : NSControlStateValueOn;
+
+    if (path) {
+        NSMenuItem *fileItem = [self addInfo:submenu title:path.lastPathComponent symbol:nil];
+        fileItem.state = NSControlStateValueOn;
+        fileItem.toolTip = path;
+    }
+    [self addAction:submenu title:@"Choose EDID File…" action:@selector(chooseEDID:) mutating:YES];
+    [submenu addItem:[NSMenuItem separatorItem]];
+    [self addAction:submenu title:@"Show EDID Info…" action:@selector(showEDIDInfo:) mutating:NO];
+    return submenu;
+}
+
+#pragma mark Actions
+
+- (void)showAlert:(NSString *)title text:(NSString *)text {
+    [NSApp activateIgnoringOtherApps:YES];
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = title;
+    alert.informativeText = text ?: @"";
+    [alert runModal];
+}
+
+// Runs CLI steps in order on a background queue and stops at the first failure.
+- (void)runSteps:(NSArray<NSArray<NSString *> *> *)steps title:(NSString *)title {
+    if (self.busyTitle) return;
+    self.busyTitle = title;
+    NSString *tool = ResolvedExecutablePath();
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *failure = nil;
+        for (NSArray<NSString *> *step in steps) {
+            NSString *output = nil;
+            int status = RunTool(tool, step, &output);
+            if (status != 0) {
+                failure = [NSString stringWithFormat:@"`%@ %@` exited with %d.\n\n%@",
+                           kToolName, step.firstObject, status, output ?: @""];
+                break;
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.busyTitle = nil;
+            [self updateIcon];
+            if (failure) [self showAlert:@"EDID Override" text:failure];
+        });
+    });
+}
+
+- (void)applyOverride:(id)sender {
+    [self runSteps:@[[self command:@"apply"]] title:@"Applying EDID…"];
+}
+
+- (void)resetOverride:(id)sender {
+    NSMutableArray *steps = [NSMutableArray array];
+    if (AgentInstalled()) {
+        [NSApp activateIgnoringOtherApps:YES];
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"Turn off auto-apply and reset?";
+        alert.informativeText = @"The auto-apply agent would re-apply the EDID right away, "
+                                @"so reset turns it off first. Turn it on again from the menu.";
+        [alert addButtonWithTitle:@"Reset"];
+        [alert addButtonWithTitle:@"Cancel"];
+        if ([alert runModal] != NSAlertFirstButtonReturn) return;
+        [steps addObject:@[@"uninstall-agent"]];
+    }
+    [steps addObject:[self command:@"reset"]];
+    [self runSteps:steps title:@"Resetting EDID…"];
+}
+
+- (void)selectMode:(NSMenuItem *)sender {
+    NSDictionary *entry = sender.representedObject;
+    NSUserDefaults *defaults = MenuDefaults();
+    [defaults setInteger:[entry[@"w"] integerValue] forKey:kPrefWidth];
+    [defaults setInteger:[entry[@"h"] integerValue] forKey:kPrefHeight];
+    [defaults setDouble:[entry[@"r"] doubleValue] forKey:kPrefRefresh];
+    [defaults setBool:[entry[@"hidpi"] boolValue] forKey:kPrefHiDPI];
+
+    // A running agent would switch back to its old target, so reinstall it with
+    // the new one. On startup it sets the mode itself.
+    if (AgentInstalled()) {
+        [self runSteps:@[[self command:@"install-agent"]] title:@"Changing resolution…"];
+    } else {
+        [self runSteps:@[[self command:@"set-mode"]] title:@"Changing resolution…"];
+    }
+}
+
+- (void)edidChanged {
+    [self updateIcon];
+    if (AgentInstalled()) {
+        [self runSteps:@[[self command:@"install-agent"]] title:@"Updating auto-apply…"];
+    }
+}
+
+- (void)useBuiltInEDID:(id)sender {
+    [MenuDefaults() removeObjectForKey:kPrefEDIDPath];
+    [self edidChanged];
+}
+
+- (void)chooseEDID:(id)sender {
+    [NSApp activateIgnoringOtherApps:YES];
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.message = @"Choose an EDID file (raw binary, base64, or hex).";
+    panel.prompt = @"Use EDID";
+    if ([panel runModal] != NSModalResponseOK) return;
+
+    NSString *path = panel.URL.path;
+    NSError *error = nil;
+    if (!EDIDFromFile(path, &error)) {
+        [self showAlert:@"Invalid EDID" text:error.localizedDescription];
+        return;
+    }
+    [MenuDefaults() setObject:path forKey:kPrefEDIDPath];
+    [self edidChanged];
+}
+
+- (void)showEDIDInfo:(id)sender {
+    NSMutableArray *arguments = [NSMutableArray arrayWithObject:@"edid-info"];
+    if (self.edidPath) [arguments addObjectsFromArray:@[@"--edid-file", self.edidPath]];
+    NSString *output = nil;
+    RunTool(ResolvedExecutablePath(), arguments, &output);
+    [self showAlert:@"EDID Info" text:output];
+}
+
+- (void)toggleAgent:(id)sender {
+    if (AgentInstalled()) {
+        [self runSteps:@[@[@"uninstall-agent"]] title:@"Turning off auto-apply…"];
+    } else {
+        [self runSteps:@[[self command:@"install-agent"]] title:@"Turning on auto-apply…"];
+    }
+}
+
+- (void)toggleLoginItem:(id)sender {
+    SMAppService *service = [SMAppService mainAppService];
+    NSError *error = nil;
+    BOOL ok = (service.status == SMAppServiceStatusEnabled)
+        ? [service unregisterAndReturnError:&error]
+        : [service registerAndReturnError:&error];
+    if (!ok) [self showAlert:@"Open at Login" text:error.localizedDescription];
+}
+
+- (void)openLog:(id)sender {
+    NSString *log = AgentLogPath();
+    if (![[NSFileManager defaultManager] fileExistsAtPath:log]) {
+        [self showAlert:@"No log yet" text:@"The auto-apply agent has not written a log."];
+        return;
+    }
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:log]];
+}
+
+@end
+
+static MenuController *gMenuController;
+
+static int CommandMenu(void) {
+    NSApplication *app = [NSApplication sharedApplication];
+    app.activationPolicy = NSApplicationActivationPolicyAccessory;
+    gMenuController = [MenuController new];
+    app.delegate = gMenuController;
+    [app run];
+    return 0;
+}
+
 #pragma mark - main
 
 int main(int argc, char **argv) {
@@ -1529,6 +2051,11 @@ int main(int argc, char **argv) {
         }
 
         NSString *command = options.command;
+        // Launched from Finder as an app: show the menu bar UI.
+        if (argc < 2 && IsAppBundle()) command = @"menu";
+        if ([command isEqualToString:@"menu"]) {
+            return CommandMenu();
+        }
         if ([command isEqualToString:@"help"] || [command isEqualToString:@"--help"]) {
             PrintUsage(stdout);
             return 0;
