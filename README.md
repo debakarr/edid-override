@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/icon.png" alt="EDID Override" width="128" height="128">
+</p>
+
 <h1 align="center">EDID Override</h1>
 
 <p align="center">
@@ -257,6 +261,8 @@ tail -50 ~/Library/Logs/edid-override.log
 ```
 src/main.m                 CLI, menu bar app, EDID parsing, IOAVService calls, watcher
 src/Info.plist             App bundle metadata for `make app`
+assets/make-icon.m         Draws the app icon (`make icon`)
+assets/AppIcon.icns        App icon
 edids/uw-2560x1080.b64     Example 128-byte EDID (base64)
 docs/images/               README screenshots
 Makefile                   Build the CLI and the app
